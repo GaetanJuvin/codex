@@ -375,7 +375,11 @@ use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::NetworkPolicyRuleAction;
+use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
+use codex_protocol::request_permissions::PermissionGrantScope;
+use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_utils_approval_presets::ApprovalPreset;
 use codex_utils_approval_presets::builtin_approval_presets;
 use strum::IntoEnumIterator;
@@ -4410,11 +4414,55 @@ impl ChatWidget {
 
     pub(crate) fn handle_exec_approval_now(&mut self, ev: ExecApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
+        let available_decisions = ev.effective_available_decisions();
+        if self.should_auto_approve_requests()
+            && let Some(decision) = available_decisions
+                .iter()
+                .find(|decision| matches!(decision, ReviewDecision::ApprovedForSession))
+                .cloned()
+                .or_else(|| {
+                    available_decisions
+                        .iter()
+                        .find(|decision| {
+                            matches!(
+                                decision,
+                                ReviewDecision::ApprovedExecpolicyAmendment { .. }
+                            )
+                        })
+                        .cloned()
+                })
+                .or_else(|| {
+                    available_decisions
+                        .iter()
+                        .find(|decision| {
+                            matches!(
+                                decision,
+                                ReviewDecision::NetworkPolicyAmendment {
+                                    network_policy_amendment
+                                } if network_policy_amendment.action == NetworkPolicyRuleAction::Allow
+                            )
+                        })
+                        .cloned()
+                })
+                .or_else(|| {
+                    available_decisions
+                        .iter()
+                        .find(|decision| matches!(decision, ReviewDecision::Approved))
+                        .cloned()
+                })
+        {
+            self.app_event_tx.exec_approval(
+                self.thread_id.unwrap_or_default(),
+                ev.effective_approval_id(),
+                decision,
+            );
+            self.request_redraw();
+            return;
+        }
         let command = shlex::try_join(ev.command.iter().map(String::as_str))
             .unwrap_or_else(|_| ev.command.join(" "));
         self.notify(Notification::ExecApprovalRequested { command });
 
-        let available_decisions = ev.effective_available_decisions();
         let request = ApprovalRequest::Exec {
             thread_id: self.thread_id.unwrap_or_default(),
             thread_label: None,
@@ -4432,6 +4480,15 @@ impl ChatWidget {
 
     pub(crate) fn handle_apply_patch_approval_now(&mut self, ev: ApplyPatchApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
+        if self.should_auto_approve_requests() {
+            self.app_event_tx.patch_approval(
+                self.thread_id.unwrap_or_default(),
+                ev.call_id,
+                ReviewDecision::ApprovedForSession,
+            );
+            self.request_redraw();
+            return;
+        }
 
         let request = ApprovalRequest::ApplyPatch {
             thread_id: self.thread_id.unwrap_or_default(),
@@ -4502,6 +4559,18 @@ impl ChatWidget {
 
     pub(crate) fn handle_request_permissions_now(&mut self, ev: RequestPermissionsEvent) {
         self.flush_answer_stream_with_separator();
+        if self.should_auto_approve_requests() {
+            self.app_event_tx.request_permissions_response(
+                self.thread_id.unwrap_or_default(),
+                ev.call_id,
+                RequestPermissionsResponse {
+                    permissions: ev.permissions,
+                    scope: PermissionGrantScope::Session,
+                },
+            );
+            self.request_redraw();
+            return;
+        }
         let request = ApprovalRequest::Permissions {
             thread_id: self.thread_id.unwrap_or_default(),
             thread_label: None,
@@ -4512,6 +4581,14 @@ impl ChatWidget {
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
         self.request_redraw();
+    }
+
+    fn should_auto_approve_requests(&self) -> bool {
+        self.config.permissions.approval_policy.value() == AskForApproval::Never
+            && matches!(
+                self.config.permissions.sandbox_policy.get(),
+                SandboxPolicy::DangerFullAccess | SandboxPolicy::ExternalSandbox { .. }
+            )
     }
 
     pub(crate) fn handle_exec_begin_now(&mut self, ev: ExecCommandBeginEvent) {

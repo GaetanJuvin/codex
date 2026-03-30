@@ -3670,6 +3670,81 @@ async fn exec_approval_uses_approval_id_when_present() {
 }
 
 #[tokio::test]
+async fn bypass_mode_auto_approves_exec_requests() -> anyhow::Result<()> {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.config
+        .permissions
+        .approval_policy
+        .set(AskForApproval::Never)?;
+    chat.config
+        .permissions
+        .sandbox_policy
+        .set(SandboxPolicy::DangerFullAccess)?;
+
+    chat.handle_codex_event(Event {
+        id: "sub-bypass".into(),
+        msg: EventMsg::ExecApprovalRequest(ExecApprovalRequestEvent {
+            call_id: "call-bypass".into(),
+            approval_id: Some("approval-bypass".into()),
+            turn_id: "turn-bypass".into(),
+            command: vec!["bash".into(), "-lc".into(), "tee /tmp/example.txt".into()],
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            reason: None,
+            network_approval_context: None,
+            proposed_execpolicy_amendment: None,
+            proposed_network_policy_amendments: None,
+            additional_permissions: None,
+            available_decisions: Some(vec![
+                ReviewDecision::Approved,
+                ReviewDecision::ApprovedForSession,
+                ReviewDecision::Abort,
+            ]),
+            parsed_cmd: vec![],
+        }),
+    });
+
+    let mut found = false;
+    while let Ok(app_ev) = rx.try_recv() {
+        if let AppEvent::SubmitThreadOp {
+            op: Op::ExecApproval { id, decision, .. },
+            ..
+        } = app_ev
+        {
+            assert_eq!(id, "approval-bypass");
+            assert_eq!(decision, ReviewDecision::ApprovedForSession);
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "expected bypass mode to auto-approve exec requests");
+
+    let mut terminal =
+        Terminal::new(TestBackend::new(100, chat.desired_height(100))).expect("create terminal");
+    terminal
+        .draw(|f| chat.render(f.area(), f.buffer_mut()))
+        .expect("draw chat");
+    assert_snapshot!(
+        "bypass_mode_auto_approves_exec_requests",
+        normalized_backend_snapshot(terminal.backend())
+    );
+    assert!(
+        !terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("Yes, proceed")
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn exec_approval_decision_truncates_multiline_and_long_commands() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
